@@ -13,6 +13,7 @@ from netaddr import (
     AddrFormatError,
     ZEROFILL,
     NOHOST,
+    valid_ipv4,
 )
 
 
@@ -340,6 +341,205 @@ def test_ipaddress_constructor_zero_filled_octets_v4():
         assert IPAddress('010.000.001', flags=INET_PTON | ZEROFILL)
 
     assert IPAddress('010.000.000.001', flags=INET_PTON | ZEROFILL) == IPAddress('10.0.0.1')
+
+
+# -----------------------------------------------------------------------------
+# Audit-pipeline semantics for the same dirty field seen through every parsing
+# mode. The field must either parse to the address endorsed by the documented
+# semantics of the selected flags, or fail with AddrFormatError so it can be
+# routed to quarantine; it must never resolve to a different real device.
+# -----------------------------------------------------------------------------
+ALL_PARSE_FLAGS_V4 = [
+    0,
+    INET_PTON,
+    INET_ATON,
+    ZEROFILL,
+    INET_ATON | ZEROFILL,
+    INET_PTON | ZEROFILL,
+]
+
+
+@pytest.mark.parametrize(
+    ('address', 'expected_by_mode'),
+    [
+        (
+            '010.001.002.003',
+            {
+                # strict modes: leading-zero octets are a format error, never
+                # silently treated as octal 8.1.2.3.
+                0: None,
+                INET_PTON: None,
+                # legacy inet_aton: leading zeros really do mean octal.
+                INET_ATON: '8.1.2.3',
+                # zerofill modes: decimal padding only.
+                ZEROFILL: '10.1.2.3',
+                INET_ATON | ZEROFILL: '10.1.2.3',
+                INET_PTON | ZEROFILL: '10.1.2.3',
+            },
+        ),
+        (
+            '10.1',
+            {
+                0: None,
+                INET_PTON: None,
+                INET_ATON: '10.0.0.1',
+                # abbreviated addresses stay invalid under the strict modes
+                # even after zero stripping.
+                ZEROFILL: None,
+                INET_ATON | ZEROFILL: '10.0.0.1',
+                INET_PTON | ZEROFILL: None,
+            },
+        ),
+        (
+            '10.1.2',
+            {
+                0: None,
+                INET_PTON: None,
+                INET_ATON: '10.1.0.2',
+                ZEROFILL: None,
+                INET_ATON | ZEROFILL: '10.1.0.2',
+                INET_PTON | ZEROFILL: None,
+            },
+        ),
+    ],
+)
+def test_dirty_log_field_resolves_deterministically_per_flag_set(address, expected_by_mode):
+    for flags in ALL_PARSE_FLAGS_V4:
+        expected = expected_by_mode[flags]
+        if expected is None:
+            #   Rejected fields are quarantine material: format error plus a
+            #   negative legality verdict, no other exception type.
+            with pytest.raises(AddrFormatError):
+                IPAddress(address, flags=flags)
+            assert valid_ipv4(address, flags) is False
+        else:
+            ip = IPAddress(address, flags=flags)
+            assert str(ip) == expected
+            assert valid_ipv4(address, flags) is True
+
+
+def test_legality_screen_matches_constructor_for_strict_and_aton_modes():
+    #   For the modes without ZEROFILL preprocessing, valid_ipv4() must agree
+    #   with the constructor for every field: a positive verdict means the
+    #   constructor succeeds, a negative one means AddrFormatError.
+    fields = [
+        '10.0.0.1',
+        '010.001.002.003',
+        '10.1',
+        '10.1.2',
+        '0177',
+        '0x7f',
+        '255.255.255.256',
+        '1.2.3.4.5',
+        'abc',
+        '',
+        '08.0.0.1',
+    ]
+    for flags in (0, INET_PTON, INET_ATON):
+        for field in fields:
+            if valid_ipv4(field, flags):
+                #   A positive verdict must be backed by a real, canonicalized
+                #   address - a dirty field must never be screened as legal and
+                #   then land on an unintended device.
+                assert str(IPAddress(field, flags=flags))
+            else:
+                with pytest.raises(AddrFormatError):
+                    IPAddress(field, flags=flags)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        'valid_ipv4() must return a plain True/False verdict, but with '
+        'ZEROFILL enabled it currently lets int() raise a raw ValueError for '
+        'non-decimal fields, which would abort the batch. Remove once fixed.'
+    ),
+)
+def test_legality_screen_never_raises_for_zerofill_modes():
+    fields = [
+        '10.0.0.1',
+        '010.001.002.003',
+        '10.1',
+        '0177',
+        '0x7f',
+        '1.0x0f',
+        'abc',
+        '',
+        '...',
+        '1.2.3.',
+    ]
+    for flags in (ZEROFILL, INET_ATON | ZEROFILL, INET_PTON | ZEROFILL):
+        for field in fields:
+            #   The legality filter is only allowed to answer yes or no; any
+            #   exception escapes into the pipeline as a batch-aborting error.
+            assert valid_ipv4(field, flags) in (True, False)
+
+
+@pytest.mark.parametrize(
+    'address',
+    [
+        #   decimal-parseable tokens that fail the structural/range checks
+        #   after zerofill normalization. (Note: bare IPv6 strings such as
+        #   'fe80::' are instead detected as IPv6 by IPAddress - see the
+        #   strategy-level tests for the IPv4-specific rejection contract.)
+        '1.2.3.4.5',
+        '256.1.1.1',
+        '999.1.1.1',
+        '1.2.3.256',
+        '4294967296',
+    ],
+)
+@pytest.mark.parametrize('flags', [ZEROFILL, INET_ATON | ZEROFILL, INET_PTON | ZEROFILL])
+def test_zerofill_structurally_bad_fields_raise_format_error(address, flags):
+    with pytest.raises(AddrFormatError):
+        IPAddress(address, flags=flags)
+    assert valid_ipv4(address, flags) is False
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        'quarantine contract for ZEROFILL modes: unparseable fields must raise '
+        'AddrFormatError so the batch can continue, but str_to_int currently '
+        'lets int() raise a raw ValueError for them. Remove once fixed.'
+    ),
+)
+@pytest.mark.parametrize(
+    'address',
+    [
+        #   hexadecimal tokens cannot be decimalized by the zerofill step.
+        '0x7f',
+        '0x7f.1',
+        '0x7f.0x1',
+        '1.0x0f',
+        '1.2.3.0x4',
+        '0xffffffff',
+        #   structurally broken / non-numeric manual entries.
+        '',
+        '...',
+        '1.2.3.',
+        '.1.2.3',
+        '1..2.3',
+        'abc',
+    ],
+)
+@pytest.mark.parametrize('flags', [ZEROFILL, INET_ATON | ZEROFILL, INET_PTON | ZEROFILL])
+def test_zerofill_dirty_fields_raise_format_error_not_raw_valueerror(address, flags):
+    #   Anything other than AddrFormatError would abort the whole batch rather
+    #   than sending just this field to quarantine.
+    with pytest.raises(AddrFormatError):
+        IPAddress(address, flags=flags)
+    assert valid_ipv4(address, flags) is False
+
+
+def test_inet_aton_and_inet_pton_flags_are_mutually_exclusive():
+    with pytest.raises(ValueError):
+        IPAddress('10.0.0.1', flags=INET_ATON | INET_PTON)
+
+
+def test_unrecognized_ipaddress_flags_are_rejected():
+    with pytest.raises(ValueError):
+        IPAddress('10.0.0.1', flags=128)
 
 
 def test_ipnetwork_constructor_v4():
